@@ -142,6 +142,8 @@ unaffected, since a pull request in their repository cannot reach this action.
 **Before moving `v1` for a change to the prompts, the reviewers or the model**, open a
 pull request that plants bugs which only show on particular inputs, and check that the
 review reports them. A review that finds nothing looks the same as a review of clean code.
+Make it large, or replay a big pull request whose bugs are known: even a review that skims
+finds most of the bugs in a 250-line change.
 
 ## Inputs
 
