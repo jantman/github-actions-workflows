@@ -29,6 +29,32 @@ jobs:
           ./actionlint -color
           shellcheck claude-pr-review/*.sh
 
+      - name: Check that tokens are redacted
+        # Made-up tokens in no known shape, because the shape patterns would hide a break.
+        run: |
+          python3 - <<'PY'
+          import base64, json, os, pathlib, subprocess
+          token = "made+up/token?" + "0123456789abcdefXYZ" * 12
+          wrap = lambda s, sep: sep.join(s[i:i + 76] for i in range(0, len(s), 76))
+          file = pathlib.Path(os.environ["RUNNER_TEMP"], "redact.txt")
+          bad = 0
+          for before in ("", "a", "ab", "GH_TOKEN="):
+              b64 = base64.b64encode((before + token).encode()).decode()
+              for text in (before + token, b64):
+                  for sep in ("", "\n", "\r\n", "\n\t", "\n+", "\n> ", "\n2\t", "\n  2→", "\n2:"):
+                      for form in (wrap(text, sep), json.dumps(wrap(text, sep))):
+                          file.write_text(f"keep weight_sensor_controller_module {form} keep")
+                          subprocess.run(["claude-pr-review/redact.pl", file], check=True,
+                                         env={**os.environ, "REDACT_TOKENS": f"\n{token}\n"})
+                          got = file.read_text()
+                          if (not got.startswith("keep weight_sensor_controller_module ")
+                                  or not got.endswith(" keep") or "REDACTED" not in got
+                                  or len(got) > 90):
+                              print(f"not redacted properly: {before!r} {sep!r} {got!r}")
+                              bad += 1
+          raise SystemExit(bad > 0)
+          PY
+
       - name: Check the composite actions parse and keep their contract
         run: |
           python3 - <<'PY'
