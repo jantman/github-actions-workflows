@@ -85,6 +85,8 @@ Hence the attribution line in every review body, and the hidden
 reviews. **The markers are a contract — keep them byte-identical across repositories and
 versions.**
 
+The runner needs `perl` with `MIME::Base64` for the redaction, which `ubuntu-latest` has.
+
 ### Failure paths
 
 Each of these has happened at least once:

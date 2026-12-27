@@ -4,26 +4,31 @@
 # what is posted.
 #
 # REDACT_TOKENS holds the tokens this job knows, one per line. They are removed as they are
-# and in base64, wherever they sit in the encoded text and however it is wrapped. Any other
-# token is found by its shape. Those patterns match only the shapes of real tokens, because
-# they also run over code: `weight_sensor_controller` and `x-access-token:${TOKEN}` must survive.
+# and in base64, wherever they sit in the encoded text, also when that is wrapped, indented,
+# numbered or shown as a diff or a quote. Any other token is found by its shape. Those
+# patterns match only the shapes of real tokens, because they also run over code:
+# `weight_sensor_controller` and `x-access-token:${TOKEN}` must survive.
 use strict;
 use warnings;
 use MIME::Base64 qw(encode_base64);
 
-# Line breaks inside base64 output, also when they are escaped in JSON, once or repeatedly.
-my $break = qr/(?:\s|\\+[nr])*+/;
+# What can stand between two characters of a wrapped token: white space, also when it is
+# escaped in JSON, once or repeatedly, and then a line number or a diff or quote sign.
+my $space = qr/(?:\s|\\+[nrt])/;
+my $break = qr/(?:$space++(?:(?:[0-9]+(?:\\+t|[\t:-]|\xe2\x86\x92|\\+u2192)|[-+>|])$space*+)?)?/;
+# Not on the letter of an escape: a long run of `\n` would be scanned again from each `n`.
+my $start = qr/(?<!\\)/;
 
 my @known;
 for my $token (grep { length >= 16 } split /\s+/, $ENV{REDACT_TOKENS} // '') {
-  push @known, quotemeta $token;
+  push @known, $start . join $break, map { quotemeta } split //, $token;
   # Three bytes make four characters, so what comes before the token shifts its encoding.
   # Characters that also carry bits of a neighbouring byte are left out at both ends.
   for my $shift (0 .. 2) {
     my $bits = 8 * ($shift + length $token);
     my $from = int((8 * $shift + 5) / 6);
     my $text = substr encode_base64(('x' x $shift) . $token, ''), $from, int($bits / 6) - $from;
-    push @known, join $break, map { $_ eq '+' ? '[-+]' : $_ eq '/' ? '[_/]' : $_ } split //, $text;
+    push @known, $start . join $break, map { $_ eq '+' ? '[-+]' : $_ eq '/' ? '[_/]' : $_ } split //, $text;
   }
 }
 

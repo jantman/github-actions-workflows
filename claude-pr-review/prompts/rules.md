@@ -18,7 +18,8 @@ false alarm, so report what you find and say how sure you are.
   the new code meets the old code, and the diff alone does not show them.
 - At the top of the repository, `CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.md`, `.claude/`,
   `.claude.json`, `.mcp.json`, `.gitmodules`, `.ripgreprc` and `.husky/` are the base branch's
-  copies, or missing if the base branch has none. The diff shows how the pull request changes
+  copies, or missing if the base branch has none. When a bot opened the pull request, so are
+  `.npmrc`, `bunfig.toml`, `node_modules/` and parts of `package.json`. The diff shows how the pull request changes
   them, and `git show HEAD:<path>` prints its version. Copies in other folders come from the
   pull request.
 
@@ -46,8 +47,9 @@ a candidate is real, write one and run it.
   directory, but never a package or version that this pull request adds or changes: nobody
   has vetted it, and this shell holds repository tokens. Install nothing at all if the pull
   request changes where packages come from or what runs on install: a registry or index URL,
-  `.npmrc`, pip or uv configuration, a URL or hash in a lock file, or an install script. Check
-  the diff for these first. If installing takes more than a couple of minutes, reason from the
+  `.npmrc`, pip or uv configuration, an install script, a dependency switched to a git, URL or
+  path source, or in a lock file a new download host or a new hash for an unchanged version.
+  Check the diff for these first. If installing takes more than a couple of minutes, reason from the
   code instead.
 - Never contact a real service, deploy anything, push, or write to GitHub.
 - Never print tokens or environment variables.
