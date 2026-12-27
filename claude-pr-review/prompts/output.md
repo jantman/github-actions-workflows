@@ -33,7 +33,10 @@ It must be valid JSON in this shape:
   - **medium**: a wrong result, crash or false alarm in use that will plausibly happen.
   - **low**: real, but rare, cosmetic, easy to recover from, or only a mismatch between a
     document and the code. Hardening with no known way to exploit it is low at most.
-  Judge by what happens to the people using it. When half of your findings are high, you
+  Anything that lets somebody who should not be able to read, change or delete data do so is
+  medium at least, even when it needs a guess, a visit to a hostile page, or access to the
+  local network. So is a protection this change removed.
+  Judge the rest by what happens to the people using it. When half of your findings are high, you
   are rating too high.
 - Put the most serious finding first. "findings", "unread" and "generated" are always
   present; use [] when there are none.
