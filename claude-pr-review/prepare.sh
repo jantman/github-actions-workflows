@@ -57,11 +57,17 @@ jq -n --slurpfile r "$WORK/reviews.json" --slurpfile c "$WORK/comments.json" '
 PARENTS=$(git cat-file -p HEAD | sed -n 's/^parent //p')
 if [ "$(wc -w <<< "$PARENTS")" -ne 2 ] \
    || [ "$(tail -n 1 <<< "$PARENTS")" != "${EVENT_HEAD_SHA:-$(tail -n 1 <<< "$PARENTS")}" ]; then
-  echo "::error title=Claude review needs the merge commit::HEAD is not the merge commit of this pull request. Use actions/checkout with its default ref on a pull_request event."
+  echo "::error title=Claude review needs the merge commit::HEAD is not the merge commit of this pull request's current head. Use actions/checkout with its default ref on a pull_request event. If you already do, push again."
   exit 1
 fi
-git rev-parse -q --verify 'HEAD^2' > /dev/null \
-  || git fetch --quiet --no-tags --depth=2 origin "$(git rev-parse HEAD)"
+# The credential helper is for callers that check out with persist-credentials: false.
+# shellcheck disable=SC2016  # git runs the helper in its own shell
+if ! git rev-parse -q --verify 'HEAD^2' > /dev/null \
+   && ! git -c credential.helper='!f() { echo username=x-access-token; echo "password=$GH_TOKEN"; }; f' \
+        fetch --quiet --no-tags --depth=2 origin "$(git rev-parse HEAD)"; then
+  echo "::error title=Claude review could not fetch the base::The parents of the merge commit could not be fetched. Check that the job has contents: read."
+  exit 1
+fi
 # Paths are written so that `git diff -- <path>` accepts them: renames as two files, and no
 # quoting. The empty attribute source keeps a .gitattributes rule from passing source code
 # off as binary.
@@ -74,10 +80,13 @@ git -c core.quotePath=false diff --name-only --no-renames 'HEAD^1' HEAD > "$WORK
 # that was never fully reviewed. It must be the last line, below anything the agent wrote,
 # and name the same base: a new base brings code into the diff that no review has seen.
 LAST_FULL=$(jq -r --arg base "$BASE" '[.[].body // ""
+  | select(startswith("<!-- claude-code-review -->"))
   | capture("<!-- claude-code-review-full (?<sha>[0-9a-f]{40}) (?<base>\\S+) -->\\s*$")
   | select(.base == $base).sha] | last // ""' "$WORK/reviews.json")
+# Somebody who re-runs the job wants the whole review again.
+[ "${RUN_ATTEMPT:-1}" = 1 ] || LAST_FULL=""
 if [ -n "$LAST_FULL" ]; then
-  if [ "$LAST_FULL" = "$HEAD_SHA" ] && [ "${RUN_ATTEMPT:-1}" = 1 ]; then
+  if [ "$LAST_FULL" = "$HEAD_SHA" ]; then
     skip "This commit already had a full review."
   fi
   # A force push can leave the old commit unknown, and the API lists at most 300 files.
@@ -86,17 +95,17 @@ if [ -n "$LAST_FULL" ]; then
      && [ "$(jq -r .status "$WORK/compare.json")" = ahead ] \
      && [ "$(jq '.files | length' "$WORK/compare.json")" -lt 300 ]; then
     jq -r '.files[] | .filename, .previous_filename // empty' "$WORK/compare.json" > "$WORK/scope.txt"
-    if [ ! -s "$WORK/scope.txt" ] && [ "${RUN_ATTEMPT:-1}" = 1 ]; then
-      skip "Nothing changed since the last full review."
-    fi
   fi
 fi
+[ -s "$WORK/scope.txt" ] || skip "There is nothing to review: no file changed${LAST_FULL:+ since the last full review}."
 
 # Documents only. Prompts, agent definitions and CLAUDE.md are Markdown that behaves like
-# code, so they get the full review.
+# code, so they get the full review, and so does anything in a dot directory, where most
+# tools keep theirs. Issue and pull request templates are the exception.
 MODE=light
 while IFS= read -r f; do
-  if [[ "$f" =~ (^|/)(\.claude|\.cursor|agents|commands|skills|prompts|instructions)/ ]] \
+  if [[ "${f,,}" =~ ^\.github/(issue_template/.*|pull_request_template.*)\.md$ ]]; then continue; fi
+  if [[ "$f" =~ (^|/)(\.[^/]+|agents|commands|skills|prompts|instructions)/ ]] \
      || [[ "$f" =~ (^|/)(CLAUDE|CLAUDE\.local|AGENTS|GEMINI|SKILL|copilot-instructions)\.md$ ]] \
      || ! [[ "$f" =~ \.(md|rst|adoc|png|jpe?g|gif|webp)$ ]]; then
     MODE=full

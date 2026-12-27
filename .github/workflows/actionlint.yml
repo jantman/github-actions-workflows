@@ -27,7 +27,7 @@ jobs:
         run: |
           bash <(curl -sSfL https://raw.githubusercontent.com/rhysd/actionlint/main/scripts/download-actionlint.bash)
           ./actionlint -color
-          shellcheck claude-pr-review/prepare.sh
+          shellcheck claude-pr-review/*.sh
 
       - name: Check the composite actions parse and keep their contract
         run: |

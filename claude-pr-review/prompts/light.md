@@ -11,4 +11,5 @@ followed. Leave out wording and style.
 `.claude-review/earlier.json` holds the reviews and inline comments already posted on this
 pull request. Leave out a finding that is already there.
 
-Then write the findings file described below.
+Then write the findings file described below. Its "unread" and "generated" lists cover only
+the files in `.claude-review/scope.txt`.

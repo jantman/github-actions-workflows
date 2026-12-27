@@ -155,21 +155,26 @@ runs:
       if: always() && steps.prepare.outputs.mode != 'skip'
       shell: bash
       env:
+        ACTION_DIR: ${{ github.action_path }}
         EXECUTION_FILE: ${{ steps.claude-review.outputs.execution_file }}
       run: |
-        mkdir -p "$RUNNER_TEMP/claude-logs"
+        # Built aside and moved into place last, so that a failure on the way uploads nothing
+        # instead of something with a token still in it.
+        STAGE=$(mktemp -d "$RUNNER_TEMP/claude-logs-stage.XXXXXX")
         if [ -n "$EXECUTION_FILE" ] && [ -f "$EXECUTION_FILE" ]; then
-          cp "$EXECUTION_FILE" "$RUNNER_TEMP/claude-logs/execution-output.json"
+          cp "$EXECUTION_FILE" "$STAGE/execution-output.json"
         fi
         if [ -f "$FINDINGS_FILE" ]; then
-          cp "$FINDINGS_FILE" "$RUNNER_TEMP/claude-logs/review-findings.json"
+          cp "$FINDINGS_FILE" "$STAGE/review-findings.json"
         fi
         if [ -d "$HOME/.claude/projects" ]; then
-          cp -r "$HOME/.claude/projects" "$RUNNER_TEMP/claude-logs/sessions"
+          cp -r "$HOME/.claude/projects" "$STAGE/sessions"
         fi
-        find "$RUNNER_TEMP/claude-logs" -type f -exec sed -i -E \
-          -e 's#x-access-token:[^@"[:space:]]+@#x-access-token:REDACTED@#g' \
-          -e 's#(gh[a-z]_|github_pat_|sk-ant-)[A-Za-z0-9_.-]{16,}#REDACTED#g' {} +
+        # The upload follows links, and the redaction does not.
+        find "$STAGE" -type l -delete
+        find "$STAGE" -type f -exec "$ACTION_DIR/redact.sh" {} +
+        rm -rf "$RUNNER_TEMP/claude-logs"
+        mv "$STAGE" "$RUNNER_TEMP/claude-logs"
         find "$RUNNER_TEMP/claude-logs" -type f -printf '%s\t%p\n' | sort -rn
 
     - name: Upload Claude logs
@@ -225,26 +230,34 @@ runs:
         DENIALS=$(jq -r '.permission_denials_count // (.permission_denials // [] | length)' <<<"$RESULT")
         IS_ERROR=$(jq -r '.is_error // false' <<<"$RESULT")
 
-        # Which required reviewers launched, used a tool successfully AND came back.
+        # Which required reviewers launched, ran `git diff` successfully AND came back.
         # Counted from the transcript, because the agent's own account of what it did is
         # what went unread for months. `Task` is the tool's allowlist name; the transcript
-        # calls it `Agent`. Three kinds of result look fine but are not a review: one only
-        # launched in the background, one cut off by an API error, and an empty one. They
+        # calls it `Agent`. Some results look fine but are not a review: one only launched in
+        # the background, cut off by an API error, empty, or never delivered. They
         # are matched by position, since a report may quote any of these phrases.
         REVIEWERS=$(jq -r '
           def text: if type == "string" then . else [.[]? | .text? // empty] | join("\n") end;
-          [.[] | select(.type == "user" and .parent_tool_use_id != null)
-               | select([.message.content | arrays | .[]
-                         | select(.type == "tool_result" and .is_error != true)] | length > 0)
+          [.[] | select(.type == "assistant" and .parent_tool_use_id != null)
+               | .message.content | arrays | .[]
+               | select(.type == "tool_use" and .name == "Bash")
+               | select(.input.command // "" | test("git\\b[^\\n]*\\bdiff\\b")) | .id] as $diffs
+          | [.[] | select(.type == "user" and .parent_tool_use_id != null)
+               | select(any(.message.content | arrays | .[];
+                            .type == "tool_result" and .is_error != true
+                            and (.tool_use_id as $id | $diffs | index($id))))
                | .parent_tool_use_id] as $worked
-          | [.[] | select(.type == "user") | .message.content | arrays | .[]
+          | [.[] | select(.type == "user")
+               | select(any(.tool_use_result | objects; .handback == "withheld") | not)
+               | .message.content | arrays | .[]
                | select(.type == "tool_result" and .is_error != true)
                | (.content | text) as $t
                | select($t | test("\\S"))
                | select($t | test("^\\s*Async agent launched") | not)
-               | select($t | (split("[Subagent hand-back]")[0] // "") | .[:400]
+               | select($t | if contains("[Subagent hand-back]") then split("[Subagent hand-back]")[0] else .[:1000] end
                         | test("(^|\\n)\\s*Agent terminated early due to an API error:") | not)
-               | select($t | test("(^|The report follows:)\\s*\\(Subagent completed but returned no output\\.\\)") | not)
+               | select($t | test("(^|(^|\\n)\\[Subagent hand-back\\][^\\n]*The report follows:)\\s*\\(Subagent completed but returned no output\\.\\)") | not)
+               | select($t | .[:1000] | contains("ended without delivering a report through SubagentHandback") | not)
                | .tool_use_id] as $done
           | [.[] | select(.type == "assistant") | .message.content[]
                | select(.type == "tool_use" and (.name == "Agent" or .name == "Task"))
@@ -341,6 +354,7 @@ runs:
         DENIALS: ${{ steps.stats.outputs.denials }}
         MODE: ${{ steps.prepare.outputs.mode }}
         BASE: ${{ steps.prepare.outputs.base }}
+        ACTION_DIR: ${{ github.action_path }}
         REVIEWERS: ${{ steps.stats.outputs.reviewers }}
         COMPLETE: ${{ steps.stats.outputs.complete }}
       run: |
@@ -360,6 +374,12 @@ runs:
         # The agent's text is posted under the name that prepare.sh trusts, and text in the
         # pull request can ask it to repeat a marker. So break any marker it wrote.
         DEFUSE='gsub("<!--\\s*claude-code-review"; "<!-- (quoted) claude-code-review")'
+
+        # Redacts and posts the payload. A review never expires, unlike the artifact.
+        post_review() {
+          "$ACTION_DIR/redact.sh" "$RUNNER_TEMP/review-payload.json" || return 1
+          gh api -X POST "repos/$REPO/pulls/$PR/reviews" --input "$RUNNER_TEMP/review-payload.json"
+        }
 
         # Every review body starts with this, so that a reader who sees
         # `github-actions[bot]` in the author slot is told immediately whose review this
@@ -419,8 +439,7 @@ runs:
         elif ! jq -e . "$FINDINGS_FILE" > /dev/null 2>&1; then
           BAD="it is not valid JSON"
         elif ! jq -e 'type == "object" and (.findings | type) == "array"
-                 and all(.findings[]; type == "object"
-                         and (.severity | type | . == "string" or . == "null"))' \
+                 and all(.findings[]; type == "object")' \
                "$FINDINGS_FILE" > /dev/null 2>&1; then
           BAD="it has no \"findings\" array of objects"
         fi
@@ -447,8 +466,7 @@ runs:
           jq -n --rawfile body "$RUNNER_TEMP/review-body.md" \
             '{event: "COMMENT", body: $body, comments: []}' \
             > "$RUNNER_TEMP/review-payload.json"
-          gh api -X POST "repos/$REPO/pulls/$PR/reviews" \
-            --input "$RUNNER_TEMP/review-payload.json" > /dev/null \
+          post_review > /dev/null \
             || echo "::warning title=Salvage review could not be posted::Even the final-message review was rejected."
           exit 1
         fi
@@ -456,11 +474,12 @@ runs:
         # What was not read decides whether this counts as a full review, so a value of the
         # wrong shape must not pass for "everything was read". The findings are still good.
         COVERAGE_OK=true
-        if ! jq -e '(.unread | type) == "array" and all(.unread[]; type == "string")' \
+        if ! jq -e 'all((.unread, .generated); type == "array" and all(.[]; type == "string"))' \
              "$FINDINGS_FILE" > /dev/null; then
           COVERAGE_OK=false
-          echo "::warning title=Claude review did not say what it left unread::The findings file has no \"unread\" list of paths, so this does not count as a full review."
+          echo "::warning title=Claude review did not say what it left unread::The findings file lacks an \"unread\" or \"generated\" list of paths, so this does not count as a full review."
         fi
+        ALL_READ=true
 
         SUMMARY=$(jq -r ".summary // \"\" | tostring | $DEFUSE | .[:8000]" "$FINDINGS_FILE")
 
@@ -480,15 +499,16 @@ runs:
                or ((.start_line | type) == "number" and .start_line < .line))
         '
         # Label each finding with its severity, and with what the validators could not
-        # settle, wherever it ends up. An unknown severity reads as medium.
-        jq "walk(if type == \"string\" then $DEFUSE else . end)"' | .findings = [.findings[]
-              | .severity = ((.severity // "" | ascii_downcase) as $s
+        # settle, wherever it ends up. An unknown severity reads as medium. A code fence has
+        # to stay at the start of a line.
+        jq '.findings = [.findings[]
+              | .severity = ((.severity // "" | tostring | ascii_downcase) as $s
                   | {"critical": "high", "high": "high", "low": "low"}[$s] // "medium")
               | .status = (.status // "" | tostring | ascii_downcase)
               | if (.body | type) == "string" and .body != ""
                 then .body = "**\({"high": "High", "low": "Low"}[.severity] // "Medium")"
                   + (if .status == "unconfirmed" then ", unconfirmed" else "" end)
-                  + ":** " + .body
+                  + ":**" + (if .body | test("^\\s*(```|~~~)") then "\n\n" else " " end) + .body
                 else . end]' \
           "$FINDINGS_FILE" > "$RUNNER_TEMP/findings.json"
         FINDINGS_FILE="$RUNNER_TEMP/findings.json"
@@ -515,7 +535,7 @@ runs:
         # first path has already failed the placeable test, so treat an empty string
         # exactly like a missing key -- `//` alone does not, and would emit an empty
         # heading, a blank body or a link to the repo root.
-        RENDER_FINDINGS='
+        RENDER_FINDINGS="def defuse: $DEFUSE;"'
           def present(f): (f | type) == "string" and (f | length) > 0;
           def loc:
             if present(.path) | not then "Location not given"
@@ -528,7 +548,7 @@ runs:
           def text: if present(.body) then .body else "_(no description given)_" end;
           # A review body is capped at 65536 characters. Cut between findings, never inside
           # one, where a code block could be left open over the rest of the body.
-          [ .[] | "### \(loc)\n\n\(text)\(link)\n\n" ]
+          [ .[] | "### \(loc)\n\n\(text)\(link)\n\n" | defuse ]
           | reduce .[] as $f ({out: "", left: 0};
               if .left == 0 and (.out + $f | length) <= $max then .out += $f else .left += 1 end)
           | .out + (if .left > 0
@@ -574,7 +594,7 @@ runs:
             echo "> [!WARNING]"
             echo "> **This review is incomplete** (${REVIEWERS} of 4 reviewers ran, or the run ended in an error). Do not read it as a pass."
           fi
-          local list='[.[$key] // [] | arrays | .[] | strings | "`\(.)`"]
+          local list='[.[$key] // [] | arrays | .[] | strings | '"$DEFUSE"' | "`\(.)`"]
             | if length == 0 then "" else "\($label) (\(length)): " + (.[:30] | join(", "))
               + (if length > 30 then ", and \(length - 30) more" else "" end) end'
           local unread generated
@@ -589,17 +609,17 @@ runs:
           if [ "$COVERAGE_OK" != true ]; then
             echo
             echo "> [!WARNING]"
-            echo "> The review did not say which files it left unread."
-          elif [ -n "$unread" ]; then
-            COVERAGE_OK=false
+            echo "> The review did not say properly which files it left unread."
           fi
+          if [ -n "$unread" ]; then ALL_READ=false; fi
           return 0
         }
 
         # The very last line, after everything the agent wrote.
         emit_full_marker() {
           if [ "$COMPLETE" = true ] && [ "$MODE" = full ] \
-             && [ "$COVERAGE_OK" = true ] && [ "$TRUNCATED" = false ]; then
+             && [ "$COVERAGE_OK" = true ] && [ "$ALL_READ" = true ] \
+             && [ "$TRUNCATED" = false ]; then
             echo
             echo "$FULL_MARKER"
           fi
@@ -642,9 +662,7 @@ runs:
              ))
            }' > "$RUNNER_TEMP/review-payload.json"
 
-        if gh api -X POST "repos/$REPO/pulls/$PR/reviews" \
-             --input "$RUNNER_TEMP/review-payload.json" \
-             > "$RUNNER_TEMP/resp-batched.json" 2> "$RUNNER_TEMP/err-batched.txt"; then
+        if post_review > "$RUNNER_TEMP/resp-batched.json" 2> "$RUNNER_TEMP/err-batched.txt"; then
           URL=$(jq -r '.html_url' "$RUNNER_TEMP/resp-batched.json")
           echo "review_url=$URL" >> "$GITHUB_OUTPUT"
           echo "Posted review $URL with $COUNT inline comment(s)."
@@ -691,8 +709,7 @@ runs:
           '{event: "COMMENT", body: $body, comments: []}' \
           > "$RUNNER_TEMP/review-payload.json"
 
-        if ! gh api -X POST "repos/$REPO/pulls/$PR/reviews" \
-               --input "$RUNNER_TEMP/review-payload.json" > "$RUNNER_TEMP/resp-fallback.json"; then
+        if ! post_review > "$RUNNER_TEMP/resp-fallback.json"; then
           echo "::error title=Claude review could not be posted::Both the batched and the body-only review were rejected by GitHub. The findings are in the claude-pr-review-logs-* artifact."
           cat "$RUNNER_TEMP/resp-fallback.json"
           exit 1

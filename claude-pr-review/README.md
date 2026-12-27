@@ -24,7 +24,7 @@ It is the same in every repository — copy it verbatim.
 
 | mode | when | what happens |
 |---|---|---|
-| `skip` | The pull request is a draft or closed, or this commit already had a full review (re-run the job to force another) | Posts one line. No agent runs, so it costs nothing. |
+| `skip` | The pull request is a draft or closed, or nothing changed since the last full review (re-run the job to force another) | Posts one line. No agent runs, so it costs nothing. |
 | `light` | Only documents changed since the last full review | One pass that checks the documents against the code |
 | `full` | Everything else | The whole pull request, every time, not just the new commits |
 
@@ -52,8 +52,8 @@ every change too small for the plugin's reviewers, and posted "No issues found" 
 reading a fraction of the diff. Hence:
 
 - **The check counts the reviewers in the transcript** and fails unless all four ran. The
-  agent's own account is not used. A reviewer that was cut off, came back empty or had
-  every tool call refused does not count. The same count is in the review's footer.
+  agent's own account is not used. A reviewer that never ran `git diff`, was cut
+  off or came back empty does not count. The same count is in the review's footer.
 - **The model is pinned** to an exact version, and the prompts and reviewers live here
   instead of in a plugin that changes on its own. Update them deliberately.
 - **Changed files that nobody read are listed** in the review, and withhold the marker below.
@@ -100,6 +100,9 @@ Each of these has happened at least once:
 
 ## What the caller is responsible for
 
+Run no other Claude step after this one in the same job. The variables that pin the
+reviewers' model and keep them in the foreground stay set until the job ends.
+
 Two of these cannot move into a composite action: by the time one runs, the runner is up
 and the token is minted.
 
@@ -141,7 +144,8 @@ push access — the same trust boundary as the mention job. The same people coul
 run anything in CI, which is why the reviewers may run the pull request's code. That does
 not cover the authors of its dependencies, and the reviewers' shell holds repository
 tokens, so they are told not to install a package that the pull request adds or changes.
-That is an instruction, not a sandbox. Consumers pinned at `@v1` are
+That is an instruction, not a sandbox, and the full-review marker does not withstand code
+that sets out to forge it. Tokens are redacted from the logs and the review. Consumers pinned at `@v1` are
 unaffected, since a pull request in their repository cannot reach this action.
 
 **Before moving `v1` for a change to the prompts, the reviewers or the model**, open a
