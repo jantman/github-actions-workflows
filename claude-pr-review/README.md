@@ -54,9 +54,10 @@ reading a fraction of the diff. Hence:
   agent's own account is not used. The same count is in the review's footer.
 - **The model is pinned** to an exact version, and the prompts and reviewers live here
   instead of in a plugin that changes on its own. Update them deliberately.
-- **Changed files that nobody read are listed** in the review.
+- **Changed files that nobody read are listed** in the review, and withhold that marker.
 - **Only a complete full review leaves a `<!-- claude-code-review-full <sha> -->` marker.**
-  Skips, light passes and failed runs never count as having reviewed the code.
+  Skips, light passes and failed runs never count as having reviewed the code. Markers
+  count only from `github-actions[bot]`, so keep the default `github_token`.
 - **No enumerated `Bash(cmd:*)` allowlist.** Every unlisted command is a *silent denial*.
 - `display_report` and `show_full_output` are on, and the transcript and session logs are
   uploaded as `claude-pr-review-logs-*`. Reach for that artifact first when a review looks

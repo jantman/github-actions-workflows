@@ -22,7 +22,8 @@ It must be valid JSON in this shape:
           "body": "<markdown: a bold one-line title, the trigger, the wrong result, the fix>"
         }
       ],
-      "unread": ["<path of each changed file whose diff nobody read completely>"]
+      "unread": ["<path of each changed code, configuration or document file whose diff nobody read completely>"],
+      "generated": ["<path of each unread file that is generated, vendored, captured data, a lock file or binary>"]
     }
 
 - "severity" decides where a finding is shown. High and medium become inline comments; low
@@ -34,10 +35,13 @@ It must be valid JSON in this shape:
     document and the code. Hardening with no known way to exploit it is low at most.
   Judge by what happens to the people using it. When half of your findings are high, you
   are rating too high.
-- Put the most serious finding first. "findings" and "unread" are always present; use []
-  when there are none.
+- Put the most serious finding first. "findings", "unread" and "generated" are always
+  present; use [] when there are none.
 - "line" is a number, on a line the diff adds or changes, never a deleted one. GitHub
   rejects the whole review when one comment sits anywhere else. If a finding has no such
   line, leave "line" out and it will be listed in the review body.
+- GitHub counts lines in the pull request's own branch, `HEAD^2`, not in the merge commit
+  that is checked out. Where `git diff --stat HEAD^2 HEAD -- <path>` shows a difference,
+  look the line up in `git show HEAD^2:<path>` and give that number.
 - Keep each body short. For an unconfirmed finding, say what is uncertain. Include a
   suggestion block only when committing it fixes the problem completely.

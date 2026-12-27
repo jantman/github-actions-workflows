@@ -34,6 +34,10 @@ HEAD_SHA=$(jq -r .head.sha "$WORK/pr.json")
 
 gh api --paginate "repos/$REPO/pulls/$PR/reviews?per_page=100" | jq -s 'add // []' > "$WORK/reviews.json"
 gh api --paginate "repos/$REPO/pulls/$PR/comments?per_page=100" | jq -s 'add // []' > "$WORK/comments.json"
+# Only this workflow's own posts count. Anybody can put the markers in a review on a public
+# repository, and a forged one would hide code from the reviewers.
+jq '[.[] | select(.user.login == "github-actions[bot]")]' "$WORK/reviews.json" > "$WORK/own.json"
+mv "$WORK/own.json" "$WORK/reviews.json"
 jq -n --slurpfile r "$WORK/reviews.json" --slurpfile c "$WORK/comments.json" '{
   reviews: [$r[0][] | select(.body // "" | contains("<!-- claude-code-review -->")) | {submitted_at, body}],
   comments: [$c[0][] | select(.user.login == "github-actions[bot]") | {path, line, created_at, body}]
@@ -50,7 +54,7 @@ fi
 git rev-parse -q --verify 'HEAD^2' > /dev/null \
   || git fetch --quiet --no-tags --depth=2 origin "$(git rev-parse HEAD)"
 git diff --numstat 'HEAD^1' HEAD > "$WORK/files.txt"
-git diff --name-only 'HEAD^1' HEAD > "$WORK/scope.txt"
+git diff --name-only --no-renames 'HEAD^1' HEAD > "$WORK/scope.txt"
 
 # Only a review that ran every reviewer leaves this marker. Skips, documentation passes,
 # failed runs and reviews from before this version do not, so none of them can hide code
@@ -65,7 +69,7 @@ if [ -n "$LAST_FULL" ]; then
   if gh api "repos/$REPO/compare/$LAST_FULL...$HEAD_SHA" > "$WORK/compare.json" \
      && [ "$(jq -r .status "$WORK/compare.json")" = ahead ] \
      && [ "$(jq '.files | length' "$WORK/compare.json")" -lt 300 ]; then
-    jq -r '.files[].filename' "$WORK/compare.json" > "$WORK/scope.txt"
+    jq -r '.files[] | .filename, .previous_filename // empty' "$WORK/compare.json" > "$WORK/scope.txt"
   fi
 fi
 

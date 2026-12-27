@@ -98,6 +98,9 @@ runs:
         {
           echo "FINDINGS_FILE=${GITHUB_WORKSPACE}/.claude-review-findings.json"
           echo "CLAUDE_AVATAR=${AVATAR}"
+          # An agent launched in the background never reports back here: the action stops
+          # at the first final message. This makes every agent run in the foreground.
+          echo "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1"
         } >> "$GITHUB_ENV"
 
     # NOTE: the CALLER checks out. This action does not, on purpose -- `uses: ./...`
@@ -215,7 +218,9 @@ runs:
         # `Task` is the tool's allowlist name; the transcript calls it `Agent`.
         REVIEWERS=$(jq -r '
           [.[] | select(.type == "user") | .message.content | arrays | .[]
-               | select(.type == "tool_result" and .is_error != true) | .tool_use_id] as $done
+               | select(.type == "tool_result" and .is_error != true)
+               | select(.content | tostring | contains("Async agent launched") | not)
+               | .tool_use_id] as $done
           | [.[] | select(.type == "assistant") | .message.content[]
                | select(.type == "tool_use" and (.name == "Agent" or .name == "Task"))
                | select(.input.run_in_background != true)
@@ -321,8 +326,8 @@ runs:
         # Keep it byte-identical across repositories and
         # across versions of this action; it is a contract, not a label.
         MARKER="<!-- claude-code-review -->"
-        # Names the commit, and is written only when every reviewer ran and the findings
-        # are usable. prepare.sh treats nothing else as "already reviewed".
+        # Names the commit, and is written only when every reviewer ran, the findings are
+        # usable and no code went unread. prepare.sh treats nothing else as "already reviewed".
         FULL_MARKER="<!-- claude-code-review-full $HEAD_SHA -->"
 
         # Every review body starts with this, so that a reader who sees
@@ -374,20 +379,19 @@ runs:
         FOOTER="${FOOTER} · [run log](${RUN_URL})"
 
         # `jq -e .` only proves the file parses. It does not prove the shape, and a
-        # valid-JSON-wrong-shape file is the dangerous case: every `jq` below then fails
-        # quietly (there is no `set -e` here, deliberately -- the fallback path depends
-        # on running past a failed command), COUNT and OTHER come out as empty strings,
-        # and the step posts a review claiming findings it does not show and exits 0.
-        # That is precisely the "green having done nothing" failure this exists to
-        # prevent, so the shape is checked up front.
+        # valid-JSON-wrong-shape file is the dangerous case: findings under a misspelled
+        # key would post as "No issues found", and a finding of the wrong type would fail a
+        # `jq` below and post nothing. So the shape is checked up front.
         BAD=""
         if [ ! -s "$FINDINGS_FILE" ]; then
           BAD="it is missing or empty"
         elif ! jq -e . "$FINDINGS_FILE" > /dev/null 2>&1; then
           BAD="it is not valid JSON"
-        elif ! jq -e 'type == "object" and ((.findings // []) | type == "array")' \
+        elif ! jq -e 'type == "object" and (.findings | type) == "array"
+                 and all(.findings[]; type == "object"
+                         and (.severity | type | . == "string" or . == "null"))' \
                "$FINDINGS_FILE" > /dev/null 2>&1; then
-          BAD="it is not an object with an array \"findings\" key"
+          BAD="it has no \"findings\" array of objects"
         fi
 
         if [ -n "$BAD" ]; then
@@ -484,6 +488,11 @@ runs:
 
         if [ "$TOTAL" -eq 0 ]; then
           HEADLINE="No issues found."
+          # The agent leaves out what is already on the pull request, fixed or not, so an
+          # empty list after an earlier review is not a clean bill of health.
+          if [ "$(jq '.comments | length' "$GITHUB_WORKSPACE/.claude-review/earlier.json" 2>/dev/null || echo 0)" -gt 0 ]; then
+            HEADLINE="No new issues found. Findings from earlier reviews are not repeated, so check that those are dealt with."
+          fi
         else
           HEADLINE="$TOTAL issue(s) flagged: $COUNT inline"
           if [ "$OTHER" -gt 0 ]; then
@@ -502,12 +511,22 @@ runs:
             echo "> [!WARNING]"
             echo "> **This review is incomplete** (${REVIEWERS} of 4 reviewers ran, or the run ended in an error). Do not read it as a pass."
           fi
-          local unread
-          unread=$(jq -r '[.unread // [] | arrays | .[] | strings | "`\(.)`"]
-            | if length == 0 then "" else "**Not read (\(length)):** " + (.[:30] | join(", "))
-              + (if length > 30 then ", and \(length - 30) more" else "" end) end' "$FINDINGS_FILE")
-          [ -n "$unread" ] && { echo; echo "$unread"; }
-          if [ "$COMPLETE" = true ] && [ "$MODE" = full ]; then echo; echo "$FULL_MARKER"; fi
+          local list='[.[$key] // [] | arrays | .[] | strings | "`\(.)`"]
+            | if length == 0 then "" else "\($label) (\(length)): " + (.[:30] | join(", "))
+              + (if length > 30 then ", and \(length - 30) more" else "" end) end'
+          local unread generated
+          unread=$(jq -r --arg key unread --arg label "**Not read, so not reviewed**" "$list" "$FINDINGS_FILE")
+          generated=$(jq -r --arg key generated --arg label "Generated or binary, not reviewed" "$list" "$FINDINGS_FILE")
+          if [ -n "$unread" ]; then
+            echo
+            echo "> [!WARNING]"
+            echo "> $unread"
+          fi
+          if [ -n "$generated" ]; then echo; echo "$generated"; fi
+          if [ "$COMPLETE" = true ] && [ "$MODE" = full ] && [ -z "$unread" ]; then
+            echo
+            echo "$FULL_MARKER"
+          fi
           return 0
         }
 
