@@ -1,8 +1,8 @@
 # `claude-pr-review`
 
 Reviews a pull request with Claude Code and posts the findings as **one** GitHub review,
-with the run's duration, turn count and cost in the body. Fails the check when a tool
-call was denied.
+with the run's duration, turn count and cost in the body. Fails the check when a
+required reviewer did not run.
 
 ```yaml
       - name: Checkout repository
@@ -18,27 +18,51 @@ call was denied.
 Full caller workflow: [`examples/claude-pr-review.yml`](../examples/claude-pr-review.yml).
 It is the same in every repository — copy it verbatim.
 
-## The problem this solves
+## How a review works
 
-**A green check is not evidence that a review happened.**
+[`prepare.sh`](prepare.sh) decides what the run needs before any agent starts:
 
-The action denies a tool call, the agent improvises around the gap, ends its turn and
-exits 0. With `display_report` off, the only trace is a `permission_denials_count` in a
-streamed result object that never reaches the log.
+| mode | when | what happens |
+|---|---|---|
+| `skip` | The pull request is a draft or closed, or this commit already had a full review | Posts one line. No agent runs, so it costs nothing. |
+| `light` | Only documents changed since the last full review | One pass that checks the documents against the code |
+| `full` | Everything else | The whole pull request, every time, not just the new commits |
 
-That is how `/code-review:code-review` ran for months without reviewing anything: it is
-a *Skill*, and `Skill` was missing from the allowlist. Four repositories were in that
-state. Everything here that looks like belt-and-braces is there because of it:
+A full review runs four reviewers in parallel, each on its own area: data and logic,
+security, interfaces and operations, tests and requirements. They may write and run small
+scripts to check a suspicion. Validators then try to disprove what they found. Only a
+disproved finding is dropped; one that nobody could settle is posted as **Unconfirmed**.
+Findings already on the pull request are not repeated.
 
-- `Skill`, `Task` and `Write` in the default allowlist, with a lint check in this repo
-  that fails if anyone removes them.
-- **No enumerated `Bash(cmd:*)` allowlist.** The review plugin fans out subagents that
-  reach for `sed`/`awk`/`jq`/`diff`, and every unlisted command is a *silent denial*.
-- `display_report` and `show_full_output` on, plus the transcript and session logs
-  uploaded as `claude-pr-review-logs-*` — the action otherwise discards both with the
-  runner. Reach for that artifact first when a run is green but posted nothing.
-- Duration, turns, cost and `permission_denials_count` in the job summary and the review
-  footer, and **a denial or an `is_error` result fails the check.**
+High and medium findings become inline comments. Low ones are folded into the review body.
+
+The agents are in [`reviewers/agents/`](reviewers/agents/) and the prompts in
+[`prompts/`](prompts/). [`prompts/rules.md`](prompts/rules.md) says what counts as a
+finding, and applies to every reviewer.
+
+Expect several dollars and 5 to 20 minutes for a large pull request, and some false
+alarms. This is tuned for repositories where nobody else reviews the code.
+
+## A green check is not evidence that a review happened
+
+That has been false twice, for months each time. First `Skill` was missing from the
+allowlist, so the review plugin was silently denied. Later a new default model judged
+every change too small for the plugin's reviewers, and posted "No issues found" after
+reading a fraction of the diff. Hence:
+
+- **The check counts the reviewers in the transcript** and fails unless all four ran. The
+  agent's own account is not used. The same count is in the review's footer.
+- **The model is pinned** to an exact version, and the prompts and reviewers live here
+  instead of in a plugin that changes on its own. Update them deliberately.
+- **Changed files that nobody read are listed** in the review.
+- **Only a complete full review leaves a `<!-- claude-code-review-full <sha> -->` marker.**
+  Skips, light passes and failed runs never count as having reviewed the code.
+- **No enumerated `Bash(cmd:*)` allowlist.** Every unlisted command is a *silent denial*.
+- `display_report` and `show_full_output` are on, and the transcript and session logs are
+  uploaded as `claude-pr-review-logs-*`. Reach for that artifact first when a review looks
+  wrong.
+- An `is_error` result fails the check. Denied tool calls are a warning, and are counted in
+  the footer.
 
 > [!IMPORTANT]
 > **Agent mode does not merge a base tool set into `--allowedTools`.** The list in
@@ -48,21 +72,14 @@ state. Everything here that looks like belt-and-braces is there because of it:
 
 ## The agent does not post to GitHub. This action does.
 
-The plugin's `--comment` mode posts each finding as a standalone inline comment, and a
-summary comment only when it finds nothing — upstream's inline-comment MCP server exists
-precisely so the agent cannot reach the review API. That leaves findings as N ungrouped
-comments with no top-level body to hang a summary or a cost footer off.
-
-So `--comment` is deliberately **not** passed. The agent writes its findings to a JSON
-file and this action turns them into a single `POST /pulls/N/reviews`. Every run posts
-exactly one review — including a run that decided to *skip*, because a skip that should
-not have happened is otherwise invisible.
+The agent writes its findings to a JSON file and this action turns them into a single
+`POST /pulls/N/reviews`, so they arrive together with a summary and the cost.
 
 Reviews are authored by `github-actions[bot]`, not `claude[bot]`: claude-code-action
 revokes its own GitHub App token in an `if: always()` step before the posting step runs.
 Hence the attribution line in every review body, and the hidden
 `<!-- claude-code-review -->` marker that later runs use to find their own previous
-reviews. **That marker is a contract — keep it byte-identical across repositories and
+reviews. **The markers are a contract — keep them byte-identical across repositories and
 versions.**
 
 ### Failure paths
@@ -71,6 +88,7 @@ Each of these has happened at least once:
 
 | situation | what the action does |
 |---|---|
+| Fewer than four reviewers ran | Posts what there is with a warning, then **fails** |
 | Findings file missing, unparseable, or the wrong shape | Posts the agent's raw final message from the transcript, then **fails** |
 | GitHub 422s the batched review (a finding on a line the diff doesn't touch) | Retries once with the findings folded into the body |
 | Any non-422 rejection | Does **not** retry — it may have created the review server-side, and a retry would double-post |
@@ -94,7 +112,9 @@ and the token is minted.
    log, and the reviewer silently loses the ability to read CI results.
 3. **`concurrency`**, so a new push supersedes the review it interrupted rather than
    burning a full agent run on code that no longer exists.
-4. **`actions/checkout`** — see [Conventions](../README.md#conventions).
+4. **`actions/checkout`** with its default ref, at any depth — see
+   [Conventions](../README.md#conventions). The review reads the pull request's diff from
+   the merge commit that this leaves at `HEAD`.
 
 ## Testing a change
 
@@ -114,8 +134,13 @@ this repository `./claude-pr-review` resolves to the pull request's checked-out 
 The flip side is the same hole the validation guard exists to close: in *this*
 repository a pull request can change what the workflow does without changing the
 workflow file. Fork PRs get no secrets and are skipped, so it is bounded to people with
-push access — the same trust boundary as the mention job. Consumers pinned at `@v1` are
+push access — the same trust boundary as the mention job. The same people could already
+run anything in CI, which is why the reviewers may run the pull request's code. Consumers pinned at `@v1` are
 unaffected, since a pull request in their repository cannot reach this action.
+
+**Before moving `v1` for a change to the prompts, the reviewers or the model**, open a
+pull request that plants bugs which only show on particular inputs, and check that the
+review reports them. A review that finds nothing looks the same as a review of clean code.
 
 ## Inputs
 
@@ -123,8 +148,9 @@ unaffected, since a pull request in their repository cannot reach this action.
 |---|---|---|---|
 | `claude_code_oauth_token` | yes | — | Generate with `claude setup-token`. |
 | `github_token` | no | `${{ github.token }}` | Posts the review; needs `pull-requests: write`. |
-| `allowed_tools` | no | see [`action.yml`](action.yml) | The **complete** `--allowedTools` list. Override only to add — removing `Skill`, `Task` or `Write` breaks the review in ways that still exit 0. |
-| `prompt_extra` | no | `''` | Extra review instructions. Inserted after the findings-file contract, but **before** the do-not-background block, which must stay last. |
+| `model` | no | see [`action.yml`](action.yml) | Used by the coordinator and every reviewer. Pinned to an exact version. |
+| `allowed_tools` | no | see [`action.yml`](action.yml) | The **complete** `--allowedTools` list. Override only to add — removing `Task`, `Write` or `Bash` breaks the review. |
+| `prompt_extra` | no | `''` | Extra review instructions. Inserted after the findings-file contract, but **before** the non-interactive block, which must stay last. |
 | `retention_days` | no | `14` | Log artifact retention. World-readable on a public repository. |
 | `claude_avatar` | no | github.com/claude's avatar | Used in the review heading and job summary. |
 
@@ -132,6 +158,8 @@ unaffected, since a pull request in their repository cannot reach this action.
 
 | output | |
 |---|---|
+| `mode` | `full`, `light` or `skip`. |
+| `reviewers` | How many of the four required reviewers ran. |
 | `ran` | `"true"` when the agent actually started (produced an execution file). |
 | `cost` | Total USD to 4dp. Empty when the agent did not run. |
 | `denials` | `permission_denials_count` from the result block. |

@@ -28,11 +28,12 @@ jobs:
         run: |
           bash <(curl -sSfL https://raw.githubusercontent.com/rhysd/actionlint/main/scripts/download-actionlint.bash)
           ./actionlint -color
+          shellcheck claude-pr-review/prepare.sh
 
       - name: Check the composite actions parse and keep their contract
         run: |
           python3 - <<'PY'
-          import sys, yaml, pathlib
+          import re, sys, yaml, pathlib
           fail = False
           for d in ("claude-pr-review", "claude-mention"):
               a = yaml.safe_load(pathlib.Path(d, "action.yml").read_text())
@@ -44,13 +45,25 @@ jobs:
               for s in a["runs"]["steps"]:
                   if "run" in s and "shell" not in s:
                       print(f"{d}: step {s.get('name')!r} has `run` with no `shell`"); fail = True
-              # The review action's allowlist must keep the three load-bearing tools.
+              # The review action's allowlist must keep the three load-bearing tools, and
+              # its model must be an exact version, not an alias that changes by itself.
               if d == "claude-pr-review":
                   tools = a["inputs"]["allowed_tools"]["default"]
-                  for t in ("Skill", "Task", "Write"):
+                  for t in ("Task", "Write", "Bash"):
                       if t not in tools.split(","):
                           print(f"{d}: `{t}` is missing from the default allowed_tools; "
-                                "the review will exit 0 having done nothing"); fail = True
+                                "the review cannot run"); fail = True
+                  model = a["inputs"]["model"]["default"]
+                  if not re.fullmatch(r"claude-[a-z]+-\d+(-\d+)*", model):
+                      print(f"{d}: model {model!r} is not pinned to a version"); fail = True
+                  # The reviewers the check insists on must be the ones that exist.
+                  text = pathlib.Path(d, "action.yml").read_text()
+                  prompt = pathlib.Path(d, "prompts", "full.md").read_text()
+                  for f in pathlib.Path(d, "reviewers", "agents").glob("*.md"):
+                      if f"`pr-reviewers:{f.stem}`" not in prompt:
+                          print(f"{d}: prompts/full.md never launches {f.stem}"); fail = True
+                      if f.stem != "validator" and f'"{f.stem}"' not in text:
+                          print(f"{d}: action.yml does not require {f.stem}"); fail = True
               print(f"{d}: ok")
           sys.exit(1 if fail else 0)
           PY

@@ -6,7 +6,7 @@ Shared GitHub Actions for my repositories.
 
 | action | what it does |
 |---|---|
-| [`claude-pr-review`](claude-pr-review/) | Reviews every pull request unprompted with Claude Code, and posts the findings as **one** GitHub review with the run's cost in the body. |
+| [`claude-pr-review`](claude-pr-review/) | Reviews every pull request unprompted with four Claude Code reviewers, and posts the findings as **one** GitHub review with the run's cost in the body. |
 | [`claude-mention`](claude-mention/) | Runs Claude Code in tag mode when someone writes `@claude` on an issue, PR or review. |
 
 Each directory has its own README with inputs, outputs, and what the calling

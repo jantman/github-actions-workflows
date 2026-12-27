@@ -1,23 +1,21 @@
 name: 'Claude PR Review'
 description: >-
   Run a Claude Code review of a pull request and post it as ONE GitHub review
-  with the run's cost in the body. Fails the check when a tool call was denied.
+  with the run's cost in the body. Fails the check when a required reviewer did not run.
 
 # >>> A GREEN RUN IS NOT EVIDENCE THAT A REVIEW HAPPENED. <<<
-# This whole action exists because that sentence was false-looking-true for months.
-# `/code-review:code-review` is a SKILL; with `Skill` missing from the allowlist the
-# action denied it, improvised the plugin's steps by hand, ended the turn and exited 0.
-# The only trace was `permission_denials_count: 1` in a result block that
-# `display_report: false` kept out of the log. Everything here that looks like
-# belt-and-braces is there because of that.
+# This whole action exists because that sentence was false-looking-true for months, twice.
+# First `Skill` was missing from the allowlist, so the review plugin was denied and the
+# agent improvised. Then a new default model decided on every pull request that the change
+# was too small for the plugin's reviewers, and 170 runs in a row reviewed next to nothing
+# and exited 0. So the reviewers and the model are pinned here, and the check counts the
+# reviewers in the transcript instead of believing the agent.
 #
 # >>> THE AGENT DOES NOT POST TO GITHUB. THIS ACTION DOES. <<<
-# The plugin's `--comment` mode posts each finding as a standalone inline comment and
-# posts a summary ONLY when it finds nothing -- upstream's inline-comment MCP server
-# exists precisely so the agent cannot reach the review API. That leaves a review with
-# findings as N ungrouped comments and no top-level body to hang a cost footer off.
-# So `--comment` is deliberately NOT passed: the agent writes findings to a JSON file
-# and "Post the review" turns them into one `POST /pulls/N/reviews`.
+# It writes findings to a JSON file, and "Post the review" turns them into one
+# `POST /pulls/N/reviews`, so that they arrive together with a summary and the cost.
+#
+# >>> THE AGENT DOES NOT DECIDE HOW MUCH TO REVIEW. prepare.sh DOES. <<<
 #
 # See README.md for the caller-side contract, the two guards that must stay in the
 # caller workflow, and why a change here IS testable by its own PR (unlike a change to
@@ -35,18 +33,24 @@ inputs:
       is why the review is authored by github-actions[bot] and not claude[bot].
     required: false
     default: ${{ github.token }}
+  model:
+    description: >-
+      Model for the coordinator and every reviewer. Pinned to an exact version on purpose:
+      an alias changes under you, and that is how reviews silently stopped once before.
+    required: false
+    default: 'claude-opus-5-6'
   allowed_tools:
     description: >-
       The COMPLETE --allowedTools list. Agent mode does not merge a base set into this,
       so anything absent here is absent from the run. Override only to add; removing
-      Skill, Task or Write breaks the review in ways that still exit 0.
+      Task, Write or Bash breaks the review.
     required: false
-    default: 'mcp__github_inline_comment__create_inline_comment,mcp__github_ci__get_ci_status,mcp__github_ci__get_workflow_run_details,mcp__github_ci__download_job_log,Read,Glob,Grep,Task,Skill,TodoWrite,Write,Bash'
+    default: 'mcp__github_ci__get_ci_status,mcp__github_ci__get_workflow_run_details,mcp__github_ci__download_job_log,Read,Glob,Grep,Task,TodoWrite,Write,Bash'
   prompt_extra:
     description: >-
       Extra instructions for repo-specific review focus. Inserted AFTER the
       findings-file contract so it cannot dislodge it, but BEFORE the
-      non-interactive/do-not-background block, which must stay last -- an agent that
+      non-interactive block, which must stay last -- an agent that
       ends its turn early is the one failure mode nothing downstream can recover from.
     required: false
     default: ''
@@ -60,6 +64,12 @@ inputs:
     default: 'https://avatars.githubusercontent.com/u/81847?s=40&v=4'
 
 outputs:
+  mode:
+    description: '"full", "light" (documents only, no reviewer agents) or "skip".'
+    value: ${{ steps.prepare.outputs.mode }}
+  reviewers:
+    description: 'How many of the four required reviewers ran. Empty when the agent did not run.'
+    value: ${{ steps.stats.outputs.reviewers }}
   ran:
     description: '"true" when the agent actually started (i.e. produced an execution file).'
     value: ${{ steps.stats.outputs.ran }}
@@ -96,119 +106,25 @@ runs:
     # own actions against a PR's copy of them. It also leaves fetch-depth, submodules
     # and LFS to the caller, which knows what the repository needs.
 
+    - name: Decide what to review
+      id: prepare
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.github_token }}
+        REPO: ${{ github.repository }}
+        PR: ${{ github.event.pull_request.number }}
+        RUN_ATTEMPT: ${{ github.run_attempt }}
+        PROMPT_EXTRA: ${{ inputs.prompt_extra }}
+        ACTION_DIR: ${{ github.action_path }}
+      run: '"$ACTION_DIR/prepare.sh"'
+
     - name: Run Claude Code Review
       id: claude-review
+      if: steps.prepare.outputs.mode != 'skip'
       uses: anthropics/claude-code-action@v1
       with:
         claude_code_oauth_token: ${{ inputs.claude_code_oauth_token }}
-        plugin_marketplaces: 'https://github.com/anthropics/claude-code.git'
-        plugins: 'code-review@claude-code-plugins'
-        # Note the absence of `--comment`: see the header. Without it the plugin stops
-        # at its step 7 having posted nothing, which is exactly what we want -- the
-        # findings come out through the JSON file instead.
-        prompt: |
-          /code-review:code-review ${{ github.repository }}/pull/${{ github.event.pull_request.number }}
-
-          Override to step 1: do NOT stop because Claude has already commented on
-          this pull request. Earlier Claude reviews are expected here and are not a
-          reason to skip. The other step 1 stop conditions (closed, draft, trivial)
-          still apply.
-
-          If Claude has commented or reviewed before, scope this review to the
-          commits pushed since Claude's most recent review rather than the whole PR
-          diff, and do not re-raise an issue that a previous review already covers.
-
-          Your own earlier reviews are NOT authored by `claude[bot]`. This workflow
-          submits them on your behalf, so they come from `github-actions[bot]` --
-          which in this repository may also author other bot comments that are not
-          yours. Find your previous reviews by their marker instead:
-
-              gh api "repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}/reviews" \
-                --jq '.[] | select(.body | contains("<!-- claude-code-review -->")) | {submitted_at, body}'
-
-          and their inline comments with `gh api .../pulls/<n>/comments`.
-
-          DO NOT POST ANYTHING TO GITHUB YOURSELF. No `gh pr comment`, no
-          `gh api .../reviews`, and no inline comments -- not even if you think the
-          findings would otherwise be lost. `--comment` is omitted on purpose. A
-          later step of this workflow collects what you write below into a single
-          GitHub review, so that the findings arrive together and carry the run's
-          cost footer. Anything you post directly is a duplicate.
-
-          Instead, as the very last thing you do, use the Write tool to write your
-          findings to this exact path:
-
-              ${{ env.FINDINGS_FILE }}
-
-          It must be valid JSON matching this schema exactly:
-
-              {
-                "verdict": "reviewed" | "skipped",
-                "skip_reason": "<one line, no newlines; why you stopped. Only when verdict is skipped>",
-                "summary": "<markdown, 1-3 sentences: what this PR does and the bottom line of the review>",
-                "findings": [
-                  {
-                    "path": "<repo-relative file path, exactly as it appears in the diff>",
-                    "line": <integer line number in the file AFTER the change>,
-                    "start_line": <integer, optional, only for a multi-line finding; must be less than "line">,
-                    "body": "<markdown -- the same content you would have put in an inline comment>"
-                  }
-                ]
-              }
-
-          Rules for that file:
-
-          - Write it ALWAYS, including when step 1 tells you to stop. In that case
-            set "verdict" to "skipped", give a "skip_reason", and use an empty
-            "findings" array. Writing this file is the one thing that must happen
-            on every path through the command, including the ones that say "stop".
-          - "findings" is always present. Use [] when you found nothing; that is a
-            clean review, not a skipped one.
-          - "line" is a JSON number, not a string, and "body" is a non-empty string.
-          - Comment only on ADDED or CHANGED lines, never on a deleted one. "line"
-            MUST be a line the diff actually touches and "path" MUST be a file the
-            diff actually changes, both as they are AFTER the change. GitHub
-            rejects a review comment anywhere else, and it rejects the WHOLE review
-            when one comment is bad, so a sloppy line number costs every other
-            finding too. If a finding genuinely has no line to sit on, leave "line"
-            out entirely -- it will be reported in the review body instead, which
-            is much better than taking the rest of the review down with it.
-          - "body" follows the command's normal inline-comment rules: brief
-            description, a committable suggestion block only when committing it
-            fixes the issue entirely, and cited links in the full-SHA
-            https://github.com/owner/repo/blob/<sha>/path#L4-L7 form.
-
-          ${{ inputs.prompt_extra }}
-
-          >>> READ THIS LAST, AND OBEY IT. <<<
-
-          This is a NON-INTERACTIVE CI run. There is nobody to hand back to and
-          nothing will resume this session: the moment you produce a final message
-          the runner is torn down and any work still in flight is lost with it.
-
-          Therefore:
-
-          - Do NOT launch background or async agents and do NOT schedule a wakeup.
-            Run every subagent synchronously and block until it returns its result.
-          - NOTHING WILL NOTIFY YOU. There is no callback, no wakeup and no resume.
-            If you are waiting on a subagent, you must block on it inside this turn.
-          - Do NOT end your turn with a status update. Both of these are real final
-            messages from real runs of this command, and each one cost the review:
-
-                "Waiting for the PR summary agent to complete before proceeding to
-                 the parallel review step"
-
-                "Still waiting on the fourth review subagent (security/logic scan
-                 of the diff) -- it will notify automatically when done"
-
-            Nothing was waiting, and nothing notified anything. Each sentence ENDED
-            the run and the PR got no review. If you find yourself about to write
-            one, you have work left to do -- do the work instead of narrating it.
-          - Writing the findings file to the exact path above is the LAST thing you
-            do, on every path through the command, including the ones that say
-            "stop".
-
-          A turn that ends without that file is a failed run that still cost money.
+        prompt: ${{ steps.prepare.outputs.prompt }}
         # Without these the log shows only "init" and "result" -- minutes of invisible
         # work and a bare permission_denials_count when it goes wrong. On a public
         # repository the job log and the artifact below are world-readable, so this is
@@ -217,12 +133,14 @@ runs:
         display_report: true
         show_full_output: true
         claude_args: |
+          --model "${{ inputs.model }}"
+          --plugin-dir "${{ steps.prepare.outputs.plugin_dir }}"
           --allowedTools "${{ inputs.allowed_tools }}"
 
     # The action writes its transcript under the runner temp dir and throws it away
     # with the runner. Without this there is no way to find out why a run posted nothing.
     - name: Collect Claude logs
-      if: always()
+      if: always() && steps.prepare.outputs.mode != 'skip'
       shell: bash
       env:
         EXECUTION_FILE: ${{ steps.claude-review.outputs.execution_file }}
@@ -240,7 +158,7 @@ runs:
         find "$RUNNER_TEMP/claude-logs" -type f -printf '%s\t%p\n' | sort -rn
 
     - name: Upload Claude logs
-      if: always()
+      if: always() && steps.prepare.outputs.mode != 'skip'
       uses: actions/upload-artifact@v7
       with:
         name: claude-pr-review-logs-${{ github.event.pull_request.number }}-${{ github.run_id }}-${{ github.run_attempt }}
@@ -252,9 +170,10 @@ runs:
     # none of this anywhere a human looks.
     - name: Summarise the run
       id: stats
-      if: always()
+      if: always() && steps.prepare.outcome == 'success' && steps.prepare.outputs.mode != 'skip'
       shell: bash
       env:
+        MODE: ${{ steps.prepare.outputs.mode }}
         EXECUTION_FILE: ${{ steps.claude-review.outputs.execution_file }}
       run: |
         set -uo pipefail
@@ -288,8 +207,26 @@ runs:
         DURATION_MS=$(jq -r '.duration_ms // 0' <<<"$RESULT")
         TURNS=$(jq -r '.num_turns // 0' <<<"$RESULT")
         COST=$(jq -r '.total_cost_usd // 0' <<<"$RESULT")
-        DENIALS=$(jq -r '.permission_denials_count // 0' <<<"$RESULT")
+        DENIALS=$(jq -r '.permission_denials_count // (.permission_denials // [] | length)' <<<"$RESULT")
         IS_ERROR=$(jq -r '.is_error // false' <<<"$RESULT")
+
+        # Which required reviewers launched AND came back. Counted from the transcript,
+        # because the agent's own account of what it did is what went unread for months.
+        # `Task` is the tool's allowlist name; the transcript calls it `Agent`.
+        REVIEWERS=$(jq -r '
+          [.[] | select(.type == "user") | .message.content | arrays | .[]
+               | select(.type == "tool_result" and .is_error != true) | .tool_use_id] as $done
+          | [.[] | select(.type == "assistant") | .message.content[]
+               | select(.type == "tool_use" and (.name == "Agent" or .name == "Task"))
+               | select(.input.run_in_background != true)
+               | select(.id as $id | $done | index($id))
+               | .input.subagent_type // "" | sub("^pr-reviewers:"; "")]
+          | unique - (unique - ["data-logic", "interfaces", "security", "tests-spec"])
+          | join(" ")' "$EXECUTION_FILE")
+        REVIEWER_COUNT=$(wc -w <<<"$REVIEWERS" | tr -d ' ')
+        COMPLETE=true
+        if [ "$MODE" = full ] && [ "$REVIEWER_COUNT" != 4 ]; then COMPLETE=false; fi
+        if [ "$IS_ERROR" = true ]; then COMPLETE=false; fi
 
         HUMAN=$(awk -v ms="$DURATION_MS" 'BEGIN {
           s = int(ms / 1000)
@@ -304,6 +241,8 @@ runs:
           echo "cost=$COST_FMT"
           echo "denials=$DENIALS"
           echo "is_error=$IS_ERROR"
+          echo "reviewers=$REVIEWER_COUNT"
+          echo "complete=$COMPLETE"
         } >> "$GITHUB_OUTPUT"
 
         {
@@ -313,17 +252,42 @@ runs:
           echo
           echo "| | |"
           echo "|---|---|"
+          echo "| Mode | $MODE |"
+          echo "| Reviewers that ran | ${REVIEWERS:-none} |"
           echo "| Duration | $HUMAN |"
           echo "| Turns | $TURNS |"
           echo "| Cost | \$$COST_FMT |"
           echo "| Permission denials | $DENIALS |"
           echo
           if [ "$DENIALS" != "0" ]; then
-            echo "**$DENIALS tool call(s) were denied.** A denied \`Skill\` or \`Task\` means the"
-            echo "review silently improvised or did not happen at all. Download the"
+            echo "**$DENIALS tool call(s) were denied.** A denied \`Task\` means a"
+            echo "reviewer did not run. Download the"
             echo "\`claude-pr-review-logs-*\` artifact and grep the transcript for the denial."
           fi
         } >> "$GITHUB_STEP_SUMMARY"
+
+    # A skip costs nothing, because the agent never starts. It still posts one line, since
+    # a skip that should not have happened is otherwise invisible. It carries its own
+    # marker, NOT the review marker: a skip is not a review.
+    - name: Post the skip
+      if: steps.prepare.outputs.mode == 'skip'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.github_token }}
+        REPO: ${{ github.repository }}
+        PR: ${{ github.event.pull_request.number }}
+        REASON: ${{ steps.prepare.outputs.reason }}
+        WORKFLOW_NAME: ${{ github.workflow }}
+      run: |
+        echo "::notice title=Claude review skipped this PR::$REASON"
+        echo "Claude review **skipped**: $REASON" >> "$GITHUB_STEP_SUMMARY"
+        BODY="<!-- claude-code-review-skipped -->
+        **Claude review skipped.** $REASON
+
+        <sub>From the \`$WORKFLOW_NAME\` workflow.</sub>"
+        jq -n --arg body "$BODY" '{event: "COMMENT", body: $body}' \
+          | gh api -X POST "repos/$REPO/pulls/$PR/reviews" --input - > /dev/null \
+          || echo "::warning title=Skip notice could not be posted::$REASON"
 
     # Turn the agent's findings into ONE GitHub review, with the run's cost in the
     # body. See the header for why the agent does not do this itself.
@@ -344,21 +308,27 @@ runs:
         TURNS: ${{ steps.stats.outputs.turns }}
         COST: ${{ steps.stats.outputs.cost }}
         DENIALS: ${{ steps.stats.outputs.denials }}
+        MODE: ${{ steps.prepare.outputs.mode }}
+        REVIEWERS: ${{ steps.stats.outputs.reviewers }}
+        COMPLETE: ${{ steps.stats.outputs.complete }}
       run: |
         set -uo pipefail
 
         # A hidden marker, so a later run can find this run's review. Nothing the agent
         # produces is attributable to it any more -- the review is submitted as
         # github-actions[bot], which may also author other bot comments in the calling
-        # repository -- and the prompt tells the agent to look for this string when
-        # scoping an incremental review. Keep it byte-identical across repositories and
+        # repository -- and prepare.sh looks for this string to collect earlier findings.
+        # Keep it byte-identical across repositories and
         # across versions of this action; it is a contract, not a label.
         MARKER="<!-- claude-code-review -->"
+        # Names the commit, and is written only when every reviewer ran and the findings
+        # are usable. prepare.sh treats nothing else as "already reviewed".
+        FULL_MARKER="<!-- claude-code-review-full $HEAD_SHA -->"
 
         # Every review body starts with this, so that a reader who sees
         # `github-actions[bot]` in the author slot is told immediately whose review this
-        # actually is. Four places below build a body -- normal, skipped,
-        # inline-rejected fallback, unusable hand-off -- and all go through here.
+        # actually is. Three places below build a body -- normal, inline-rejected
+        # fallback, unusable hand-off -- and all go through here.
         #
         # Three things about this line are deliberate, and all three were checked by
         # rendering through `POST /markdown` rather than guessed:
@@ -393,6 +363,11 @@ runs:
         }
 
         FOOTER="🔎 ${DURATION} · ${TURNS} turns · \$${COST}"
+        if [ "$MODE" = full ]; then
+          FOOTER="${FOOTER} · ${REVIEWERS}/4 reviewers"
+        else
+          FOOTER="${FOOTER} · documentation pass"
+        fi
         if [ "$DENIALS" != "0" ]; then
           FOOTER="${FOOTER} · ⚠️ ${DENIALS} permission denial(s)"
         fi
@@ -443,45 +418,7 @@ runs:
           exit 1
         fi
 
-        VERDICT=$(jq -r '.verdict // "reviewed"' "$FINDINGS_FILE")
         SUMMARY=$(jq -r '.summary // ""' "$FINDINGS_FILE")
-
-        # A deliberate skip (closed, draft, trivial) still posts a review, just a
-        # one-liner. A run that decided not to review is still a run that cost money,
-        # and leaving it visible only in the job summary is how a skip that should not
-        # have happened stays invisible -- "skipped" is the agent's own judgement, and
-        # nothing here can check it.
-        if [ "$VERDICT" = "skipped" ]; then
-          # Flattened: a newline in a workflow command truncates the annotation and
-          # dumps the rest into the log as loose text.
-          REASON=$(jq -r '.skip_reason // "no reason given"' "$FINDINGS_FILE" \
-                     | tr '\n' ' ' | sed 's/[[:space:]]*$//')
-          echo "::notice title=Claude review skipped this PR::$REASON"
-          {
-            echo
-            echo "Review **skipped**: $REASON"
-          } >> "$GITHUB_STEP_SUMMARY"
-
-          {
-            emit_header
-            echo "**Skipped this pull request.** $REASON"
-            emit_footer
-          } > "$RUNNER_TEMP/review-body.md"
-
-          jq -n --rawfile body "$RUNNER_TEMP/review-body.md" \
-            '{event: "COMMENT", body: $body, comments: []}' \
-            > "$RUNNER_TEMP/review-payload.json"
-          if gh api -X POST "repos/$REPO/pulls/$PR/reviews" \
-               --input "$RUNNER_TEMP/review-payload.json" > "$RUNNER_TEMP/resp-skip.json"; then
-            URL=$(jq -r '.html_url' "$RUNNER_TEMP/resp-skip.json")
-            echo "review_url=$URL" >> "$GITHUB_OUTPUT"
-            echo "Posted skip review $URL."
-          else
-            echo "::warning title=Skip review could not be posted::The run was skipped ($REASON) but the one-line review was rejected. See the job log."
-            cat "$RUNNER_TEMP/resp-skip.json"
-          fi
-          exit 0
-        fi
 
         # A finding GitHub cannot place on the diff is still a finding, and an agent
         # that paid for four subagents to produce it should not have it thrown away over
@@ -498,15 +435,30 @@ runs:
           and ((.start_line // null) == null
                or ((.start_line | type) == "number" and .start_line < .line))
         '
-        jq "[.findings // [] | .[] | select($PLACEABLE)]" \
+        # Label each finding with its severity, and with what the validators could not
+        # settle, wherever it ends up.
+        jq '.findings = [.findings // [] | .[]
+              | if (.body | type) == "string" and .body != ""
+                then .body = "**\({"high": "High", "low": "Low"}[.severity // ""] // "Medium")"
+                  + (if .status == "unconfirmed" then ", unconfirmed" else "" end)
+                  + ":** " + .body
+                else . end]' \
+          "$FINDINGS_FILE" > "$RUNNER_TEMP/findings.json"
+        FINDINGS_FILE="$RUNNER_TEMP/findings.json"
+        # Low ones are folded into the review body. Fifty inline comments bury the five that
+        # matter, and dropping the rest would hide them.
+        jq '[.findings[] | select(.severity == "low")]' \
+          "$FINDINGS_FILE" > "$RUNNER_TEMP/findings-low.json"
+        jq "[.findings[] | select(.severity != \"low\") | select($PLACEABLE)]" \
           "$FINDINGS_FILE" > "$RUNNER_TEMP/findings-inline.json"
-        jq "[.findings // [] | .[] | select($PLACEABLE | not)]" \
+        jq "[.findings[] | select(.severity != \"low\") | select($PLACEABLE | not)]" \
           "$FINDINGS_FILE" > "$RUNNER_TEMP/findings-unplaceable.json"
         jq '.findings // []' "$FINDINGS_FILE" > "$RUNNER_TEMP/findings-all.json"
 
         TOTAL=$(jq 'length' "$RUNNER_TEMP/findings-all.json")
         COUNT=$(jq 'length' "$RUNNER_TEMP/findings-inline.json")
         OTHER=$(jq 'length' "$RUNNER_TEMP/findings-unplaceable.json")
+        LOW=$(jq 'length' "$RUNNER_TEMP/findings-low.json")
         if [ "$OTHER" -gt 0 ]; then
           echo "::warning title=Findings could not be placed inline::$OTHER of $TOTAL findings had no usable path, line or body, so they go in the review body instead of on a line."
         fi
@@ -531,23 +483,58 @@ runs:
         '
 
         if [ "$TOTAL" -eq 0 ]; then
-          HEADLINE="No issues found. Checked for bugs and CLAUDE.md compliance."
-        elif [ "$OTHER" -eq 0 ]; then
-          HEADLINE="$TOTAL issue(s) flagged, inline below."
-        elif [ "$COUNT" -eq 0 ]; then
-          HEADLINE="$TOTAL issue(s) flagged. None of them could be placed on a line in the diff, so they are listed here."
+          HEADLINE="No issues found."
         else
-          HEADLINE="$TOTAL issue(s) flagged: $COUNT inline below, and $OTHER that could not be placed on a line, listed here."
+          HEADLINE="$TOTAL issue(s) flagged: $COUNT inline"
+          if [ "$OTHER" -gt 0 ]; then
+            HEADLINE="$HEADLINE, $OTHER listed here because they fit no line of the diff"
+          fi
+          if [ "$LOW" -gt 0 ]; then
+            HEADLINE="$HEADLINE, $LOW of low severity folded below"
+          fi
+          HEADLINE="$HEADLINE."
         fi
+
+        # Never let "no issues" stand alone over code that nobody read.
+        emit_coverage() {
+          if [ "$COMPLETE" != true ]; then
+            echo
+            echo "> [!WARNING]"
+            echo "> **This review is incomplete** (${REVIEWERS} of 4 reviewers ran, or the run ended in an error). Do not read it as a pass."
+          fi
+          local unread
+          unread=$(jq -r '[.unread // [] | arrays | .[] | strings | "`\(.)`"]
+            | if length == 0 then "" else "**Not read (\(length)):** " + (.[:30] | join(", "))
+              + (if length > 30 then ", and \(length - 30) more" else "" end) end' "$FINDINGS_FILE")
+          [ -n "$unread" ] && { echo; echo "$unread"; }
+          if [ "$COMPLETE" = true ] && [ "$MODE" = full ]; then echo; echo "$FULL_MARKER"; fi
+          return 0
+        }
 
         {
           emit_header
           [ -n "$SUMMARY" ] && { echo "$SUMMARY"; echo; }
           echo "$HEADLINE"
+          emit_coverage
           if [ "$OTHER" -gt 0 ]; then
             echo
             jq -r --arg repo "$REPO" --arg sha "$HEAD_SHA" --arg server "$SERVER_URL" \
               "$RENDER_FINDINGS" "$RUNNER_TEMP/findings-unplaceable.json"
+          fi
+          if [ "$LOW" -gt 0 ]; then
+            echo
+            echo "<details><summary>$LOW of low severity</summary>"
+            echo
+            jq -r --arg repo "$REPO" --arg sha "$HEAD_SHA" --arg server "$SERVER_URL" \
+              "$RENDER_FINDINGS" "$RUNNER_TEMP/findings-low.json" > "$RUNNER_TEMP/low.md"
+            # The review body is capped at 65536 characters.
+            head -c 40000 "$RUNNER_TEMP/low.md"
+            if [ "$(wc -c < "$RUNNER_TEMP/low.md")" -gt 40000 ]; then
+              echo
+              echo "_Truncated. The rest is in the \`claude-pr-review-logs-*\` artifact._"
+            fi
+            echo
+            echo "</details>"
           fi
           emit_footer
         } > "$RUNNER_TEMP/review-body.md"
@@ -616,6 +603,7 @@ runs:
           emit_header
           [ -n "$SUMMARY" ] && { echo "$SUMMARY"; echo; }
           echo "$TOTAL issue(s) flagged. GitHub rejected them as inline comments, so they are listed here instead."
+          emit_coverage
           echo
           cat "$RUNNER_TEMP/findings-body.md"
           emit_footer
@@ -636,19 +624,27 @@ runs:
         echo "Posted fallback review $URL with the findings in the body."
 
     # >>> Last, so everything above still happens. <<<
-    # A denied tool call is how this job passed while reviewing nothing. Treat it as a
-    # failure rather than a line in a log nobody reads.
-    - name: Fail on permission denials
+    # Reviewers that never ran are how this job passed while reviewing nothing. Fail
+    # rather than leave a line in a log nobody reads.
+    - name: Fail on an incomplete review
       if: always() && steps.stats.outputs.ran == 'true'
       shell: bash
       env:
         DENIALS: ${{ steps.stats.outputs.denials }}
         IS_ERROR: ${{ steps.stats.outputs.is_error }}
+        MODE: ${{ steps.prepare.outputs.mode }}
+        REVIEWERS: ${{ steps.stats.outputs.reviewers }}
       run: |
         STATUS=0
-        if [ "$DENIALS" != "0" ]; then
-          echo "::error title=Claude review was denied $DENIALS tool call(s)::A denied Skill or Task means the review was starved or never ran, even though the agent exited cleanly. Add the missing tool to allowed_tools. See the claude-pr-review-logs-* artifact."
+        if [ "$MODE" = full ] && [ "$REVIEWERS" != 4 ]; then
+          echo "::error title=Claude review is incomplete::Only $REVIEWERS of the 4 required reviewers ran, so this is not a review. Re-run the job; if it happens again, read the transcript in the claude-pr-review-logs-* artifact."
           STATUS=1
+        fi
+        if [ "$DENIALS" != "0" ]; then
+          # A warning, not a failure. Reviewers try things in a shell, and one refused `rm`
+          # is not a failed review. A denial that does stop a reviewer or the findings file
+          # is caught by the checks for those.
+          echo "::warning title=Claude review was denied $DENIALS tool call(s)::If the same tool is denied often, add it to allowed_tools. See the claude-pr-review-logs-* artifact."
         fi
         if [ "$IS_ERROR" = "true" ]; then
           echo "::error title=Claude review reported an error::The run's result block has is_error=true."
