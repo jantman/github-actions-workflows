@@ -6,8 +6,8 @@
 # it is made here, from the API and git, where it is the same every time.
 #
 # Needs: GH_TOKEN REPO PR RUN_ATTEMPT FINDINGS_FILE GITHUB_WORKSPACE GITHUB_OUTPUT,
-# and optionally PROMPT_EXTRA.
-# Outputs: mode (skip|light|full), reason, plugin_dir, prompt.
+# and optionally PROMPT_EXTRA and EVENT_HEAD_SHA.
+# Outputs: mode (skip|light|full), reason, base, plugin_dir, prompt.
 set -euo pipefail
 
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -29,6 +29,9 @@ out plugin_dir "$HERE/reviewers"
 
 gh api "repos/$REPO/pulls/$PR" > "$WORK/pr.json"
 HEAD_SHA=$(jq -r .head.sha "$WORK/pr.json")
+# Goes into the full-review marker, URI-encoded so that no branch name can end the comment.
+BASE=$(jq -r '.base.ref | @uri' "$WORK/pr.json")
+out base "$BASE"
 [ "$(jq -r .state "$WORK/pr.json")" = open ] || skip "The pull request is closed."
 [ "$(jq -r .draft "$WORK/pr.json")" = false ] || skip "The pull request is a draft. It gets a full review when it is marked ready."
 
@@ -38,28 +41,41 @@ gh api --paginate "repos/$REPO/pulls/$PR/comments?per_page=100" | jq -s 'add // 
 # repository, and a forged one would hide code from the reviewers.
 jq '[.[] | select(.user.login == "github-actions[bot]")]' "$WORK/reviews.json" > "$WORK/own.json"
 mv "$WORK/own.json" "$WORK/reviews.json"
-jq -n --slurpfile r "$WORK/reviews.json" --slurpfile c "$WORK/comments.json" '{
-  reviews: [$r[0][] | select(.body // "" | contains("<!-- claude-code-review -->")) | {submitted_at, body}],
-  comments: [$c[0][] | select(.user.login == "github-actions[bot]") | {path, line, created_at, body}]
-}' > "$WORK/earlier.json"
+# Other workflows post under the same name, so take only the comments of these reviews.
+jq -n --slurpfile r "$WORK/reviews.json" --slurpfile c "$WORK/comments.json" '
+  [$r[0][] | select(.body // "" | contains("<!-- claude-code-review -->"))] as $own
+  | {
+      reviews: [$own[] | {submitted_at, body}],
+      comments: [$c[0][] | select(.pull_request_review_id as $id | any($own[]; .id == $id))
+                 | {path, line, created_at, body}]
+    }' > "$WORK/earlier.json"
 
 # HEAD is the merge commit actions/checkout leaves on a pull_request event, so its first
 # parent is the base and `git diff HEAD^1 HEAD` is the pull request. That works at any
 # size, unlike `gh pr diff`, which GitHub refuses above 300 files or 20,000 lines. The
 # caller checks out at depth 1, so the parents have to be fetched.
-if [ "$(git cat-file -p HEAD | grep -c '^parent ')" -ne 2 ]; then
-  echo "::error title=Claude review needs the merge commit::HEAD is not a merge commit. Use actions/checkout with its default ref on a pull_request event."
+PARENTS=$(git cat-file -p HEAD | sed -n 's/^parent //p')
+if [ "$(wc -w <<< "$PARENTS")" -ne 2 ] \
+   || [ "$(tail -n 1 <<< "$PARENTS")" != "${EVENT_HEAD_SHA:-$(tail -n 1 <<< "$PARENTS")}" ]; then
+  echo "::error title=Claude review needs the merge commit::HEAD is not the merge commit of this pull request. Use actions/checkout with its default ref on a pull_request event."
   exit 1
 fi
 git rev-parse -q --verify 'HEAD^2' > /dev/null \
   || git fetch --quiet --no-tags --depth=2 origin "$(git rev-parse HEAD)"
-git diff --numstat 'HEAD^1' HEAD > "$WORK/files.txt"
-git diff --name-only --no-renames 'HEAD^1' HEAD > "$WORK/scope.txt"
+# Paths are written so that `git diff -- <path>` accepts them: renames as two files, and no
+# quoting. The empty attribute source keeps a .gitattributes rule from passing source code
+# off as binary.
+git --attr-source="$(git hash-object -t tree /dev/null)" -c core.quotePath=false \
+  diff --numstat --no-renames 'HEAD^1' HEAD > "$WORK/files.txt"
+git -c core.quotePath=false diff --name-only --no-renames 'HEAD^1' HEAD > "$WORK/scope.txt"
 
 # Only a review that ran every reviewer leaves this marker. Skips, documentation passes,
 # failed runs and reviews from before this version do not, so none of them can hide code
-# that was never fully reviewed.
-LAST_FULL=$(jq -r '[.[].body // "" | capture("<!-- claude-code-review-full (?<sha>[0-9a-f]{40}) -->").sha] | last // ""' "$WORK/reviews.json")
+# that was never fully reviewed. It must be the last line, below anything the agent wrote,
+# and name the same base: a new base brings code into the diff that no review has seen.
+LAST_FULL=$(jq -r --arg base "$BASE" '[.[].body // ""
+  | capture("<!-- claude-code-review-full (?<sha>[0-9a-f]{40}) (?<base>\\S+) -->\\s*$")
+  | select(.base == $base).sha] | last // ""' "$WORK/reviews.json")
 if [ -n "$LAST_FULL" ]; then
   if [ "$LAST_FULL" = "$HEAD_SHA" ] && [ "${RUN_ATTEMPT:-1}" = 1 ]; then
     skip "This commit already had a full review."
@@ -70,6 +86,9 @@ if [ -n "$LAST_FULL" ]; then
      && [ "$(jq -r .status "$WORK/compare.json")" = ahead ] \
      && [ "$(jq '.files | length' "$WORK/compare.json")" -lt 300 ]; then
     jq -r '.files[] | .filename, .previous_filename // empty' "$WORK/compare.json" > "$WORK/scope.txt"
+    if [ ! -s "$WORK/scope.txt" ] && [ "${RUN_ATTEMPT:-1}" = 1 ]; then
+      skip "Nothing changed since the last full review."
+    fi
   fi
 fi
 
@@ -77,8 +96,8 @@ fi
 # code, so they get the full review.
 MODE=light
 while IFS= read -r f; do
-  if [[ "$f" =~ (^|/)(\.claude|agents|commands|skills|prompts)/ ]] \
-     || [[ "$f" =~ (^|/)(CLAUDE|AGENTS)\.md$ ]] \
+  if [[ "$f" =~ (^|/)(\.claude|\.cursor|agents|commands|skills|prompts|instructions)/ ]] \
+     || [[ "$f" =~ (^|/)(CLAUDE|CLAUDE\.local|AGENTS|GEMINI|SKILL|copilot-instructions)\.md$ ]] \
      || ! [[ "$f" =~ \.(md|rst|adoc|png|jpe?g|gif|webp)$ ]]; then
     MODE=full
     break

@@ -27,7 +27,8 @@ there. Anything a reviewer reports reaches the pull request unless it is shown t
 3. Compare the files they say they read with `.claude-review/files.txt`. Send any code or
    configuration file that nobody read completely to a further agent. Generated files,
    lock files, vendored code, captured test data and binaries can stay unread; list them
-   under "generated".
+   under "generated". A file with a source code extension is never one of these just
+   because a tool calls it binary.
 
 4. Merge duplicates, then launch `pr-reviewers:validator` agents in parallel, each with up
    to five related candidates. Give them the full text of each candidate. Skip this step

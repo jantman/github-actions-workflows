@@ -24,14 +24,15 @@ It is the same in every repository — copy it verbatim.
 
 | mode | when | what happens |
 |---|---|---|
-| `skip` | The pull request is a draft or closed, or this commit already had a full review | Posts one line. No agent runs, so it costs nothing. |
+| `skip` | The pull request is a draft or closed, or this commit already had a full review (re-run the job to force another) | Posts one line. No agent runs, so it costs nothing. |
 | `light` | Only documents changed since the last full review | One pass that checks the documents against the code |
 | `full` | Everything else | The whole pull request, every time, not just the new commits |
 
 A full review runs four reviewers in parallel, each on its own area: data and logic,
 security, interfaces and operations, tests and requirements. They may write and run small
-scripts to check a suspicion. Validators then try to disprove what they found. Only a
-disproved finding is dropped; one that nobody could settle is posted as **Unconfirmed**.
+scripts to check a suspicion. Validators then try to disprove what they found. A finding
+is dropped only when it is disproved, purely a matter of style, or names no trigger. One
+that nobody could settle is posted as **Unconfirmed**.
 Findings already on the pull request are not repeated.
 
 High and medium findings become inline comments. Low ones are folded into the review body.
@@ -51,11 +52,12 @@ every change too small for the plugin's reviewers, and posted "No issues found" 
 reading a fraction of the diff. Hence:
 
 - **The check counts the reviewers in the transcript** and fails unless all four ran. The
-  agent's own account is not used. The same count is in the review's footer.
+  agent's own account is not used. A reviewer that was cut off, came back empty or had
+  every tool call refused does not count. The same count is in the review's footer.
 - **The model is pinned** to an exact version, and the prompts and reviewers live here
   instead of in a plugin that changes on its own. Update them deliberately.
-- **Changed files that nobody read are listed** in the review, and withhold that marker.
-- **Only a complete full review leaves a `<!-- claude-code-review-full <sha> -->` marker.**
+- **Changed files that nobody read are listed** in the review, and withhold the marker below.
+- **Only a complete full review leaves a `<!-- claude-code-review-full <sha> <base> -->` marker.**
   Skips, light passes and failed runs never count as having reviewed the code. Markers
   count only from `github-actions[bot]`, so keep the default `github_token`.
 - **No enumerated `Bash(cmd:*)` allowlist.** Every unlisted command is a *silent denial*.
@@ -93,7 +95,7 @@ Each of these has happened at least once:
 | Findings file missing, unparseable, or the wrong shape | Posts the agent's raw final message from the transcript, then **fails** |
 | GitHub 422s the batched review (a finding on a line the diff doesn't touch) | Retries once with the findings folded into the body |
 | Any non-422 rejection | Does **not** retry — it may have created the review server-side, and a retry would double-post |
-| Review body over 60 KB | Trims, with a pointer to the log artifact |
+| Review body too long for GitHub | Leaves out the last findings and the full-review marker, with a pointer to the log artifact |
 | A finding with no usable `path`/`line`/`body` | Goes in the review body rather than taking the whole batch down with it |
 
 ## What the caller is responsible for
@@ -136,7 +138,10 @@ The flip side is the same hole the validation guard exists to close: in *this*
 repository a pull request can change what the workflow does without changing the
 workflow file. Fork PRs get no secrets and are skipped, so it is bounded to people with
 push access — the same trust boundary as the mention job. The same people could already
-run anything in CI, which is why the reviewers may run the pull request's code. Consumers pinned at `@v1` are
+run anything in CI, which is why the reviewers may run the pull request's code. That does
+not cover the authors of its dependencies, and the reviewers' shell holds repository
+tokens, so they are told not to install a package that the pull request adds or changes.
+That is an instruction, not a sandbox. Consumers pinned at `@v1` are
 unaffected, since a pull request in their repository cannot reach this action.
 
 **Before moving `v1` for a change to the prompts, the reviewers or the model**, open a
