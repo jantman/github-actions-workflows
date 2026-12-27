@@ -104,8 +104,8 @@ runs:
         if-no-files-found: warn
         retention-days: ${{ inputs.retention_days }}
 
-    # Same guard as claude-pr-review: a denied tool call is how one of these jobs passes
-    # while having done nothing. There is no comment to annotate here -- in tag mode the
+    # A denied tool call is how one of these jobs passes while having done nothing.
+    # (claude-pr-review counts its reviewers instead, and only warns.) There is no comment to annotate here -- in tag mode the
     # action maintains its own tracking comment -- so the numbers go to the job summary
     # and a denial fails the check.
     - name: Summarise the run and fail on permission denials
