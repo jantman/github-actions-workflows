@@ -60,11 +60,12 @@ if [ "$(wc -w <<< "$PARENTS")" -ne 2 ] \
   echo "::error title=Claude review needs the merge commit::HEAD is not the merge commit of this pull request's current head. Use actions/checkout with its default ref on a pull_request event. If you already do, push again."
   exit 1
 fi
-# The credential helper is for callers that check out with persist-credentials: false.
+# The credential helper is for callers that check out with persist-credentials: false. Git
+# would also use it for a submodule on somebody else's server, so submodules stay out.
 # shellcheck disable=SC2016  # git runs the helper in its own shell
 if ! git rev-parse -q --verify 'HEAD^2' > /dev/null \
    && ! git -c credential.helper='!f() { echo username=x-access-token; echo "password=$GH_TOKEN"; }; f' \
-        fetch --quiet --no-tags --depth=2 origin "$(git rev-parse HEAD)"; then
+        fetch --quiet --no-tags --no-recurse-submodules --depth=2 origin "$(git rev-parse HEAD)"; then
   echo "::error title=Claude review could not fetch the base::The parents of the merge commit could not be fetched. Check that the job has contents: read."
   exit 1
 fi

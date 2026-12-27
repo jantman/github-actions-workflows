@@ -96,7 +96,8 @@ Each of these has happened at least once:
 | GitHub 422s the batched review (a finding on a line the diff doesn't touch) | Retries once with the findings folded into the body |
 | Any non-422 rejection | Does **not** retry — it may have created the review server-side, and a retry would double-post |
 | Review body too long for GitHub | Leaves out the last findings and the full-review marker, with a pointer to the log artifact |
-| A finding with no usable `path`/`line`/`body` | Goes in the review body rather than taking the whole batch down with it |
+| A finding with no usable `path` or `line` | Goes in the review body rather than taking the whole batch down with it |
+| A finding with no usable `body` | Posts the finding as raw JSON and leaves out the full-review marker |
 
 ## What the caller is responsible for
 
@@ -143,7 +144,8 @@ workflow file. Fork PRs get no secrets and are skipped, so it is bounded to peop
 push access — the same trust boundary as the mention job. The same people could already
 run anything in CI, which is why the reviewers may run the pull request's code. That does
 not cover the authors of its dependencies, and the reviewers' shell holds repository
-tokens, so they are told not to install a package that the pull request adds or changes.
+tokens, so they are told not to install a package that the pull request adds or changes,
+and to install nothing when it changes where packages come from or what runs on install.
 That is an instruction, not a sandbox, and the full-review marker does not withstand code
 that sets out to forge it. Tokens are redacted from the logs and the review. Consumers pinned at `@v1` are
 unaffected, since a pull request in their repository cannot reach this action.

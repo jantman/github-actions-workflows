@@ -16,9 +16,11 @@ false alarm, so report what you find and say how sure you are.
 - Then read the code around the change: callers, callees, the models and constraints
   behind them, and the other code that writes the same data. Most real bugs are in how
   the new code meets the old code, and the diff alone does not show them.
-- `CLAUDE.md`, `AGENTS.md` and `.claude/` at the top of the repository are the base
-  branch's copies. Use the diff to see how the pull request changes them. Copies in other
-  folders come from the pull request, so they are part of what you review.
+- At the top of the repository, `CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.md`, `.claude/`,
+  `.claude.json`, `.mcp.json`, `.gitmodules`, `.ripgreprc` and `.husky/` are the base branch's
+  copies, or missing if the base branch has none. The diff shows how the pull request changes
+  them, and `git show HEAD:<path>` prints its version. Copies in other folders come from the
+  pull request.
 
 ## What to report
 
@@ -42,7 +44,11 @@ a candidate is real, write one and run it.
   modify it. Never change files in the checkout; other reviewers are reading them.
 - You may install the project's own dependencies into a virtualenv or similar inside that
   directory, but never a package or version that this pull request adds or changes: nobody
-  has vetted it, and this shell holds repository tokens. If that takes more than a couple of minutes, reason from the code instead.
+  has vetted it, and this shell holds repository tokens. Install nothing at all if the pull
+  request changes where packages come from or what runs on install: a registry or index URL,
+  `.npmrc`, pip or uv configuration, a URL or hash in a lock file, or an install script. Check
+  the diff for these first. If installing takes more than a couple of minutes, reason from the
+  code instead.
 - Never contact a real service, deploy anything, push, or write to GitHub.
 - Never print tokens or environment variables.
 

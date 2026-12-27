@@ -157,6 +157,11 @@ runs:
       env:
         ACTION_DIR: ${{ github.action_path }}
         EXECUTION_FILE: ${{ steps.claude-review.outputs.execution_file }}
+        # Every token this job holds. The app token is Claude's own, from claude-code-action.
+        REDACT_TOKENS: |
+          ${{ inputs.github_token }}
+          ${{ inputs.claude_code_oauth_token }}
+          ${{ steps.claude-review.outputs.github_token }}
       run: |
         # Built aside and moved into place last, so that a failure on the way uploads nothing
         # instead of something with a token still in it.
@@ -173,7 +178,7 @@ runs:
         fi
         # The upload follows links, and the redaction does not.
         find "$STAGE" -type l -delete
-        find "$STAGE" -type f -exec "$ACTION_DIR/redact.sh" {} +
+        find "$STAGE" -type f -exec "$ACTION_DIR/redact.pl" {} +
         mv "$STAGE" "$RUNNER_TEMP/claude-logs"
         find "$RUNNER_TEMP/claude-logs" -type f -printf '%s\t%p\n' | sort -rn
 
@@ -359,6 +364,10 @@ runs:
         MODE: ${{ steps.prepare.outputs.mode }}
         BASE: ${{ steps.prepare.outputs.base }}
         ACTION_DIR: ${{ github.action_path }}
+        REDACT_TOKENS: |
+          ${{ inputs.github_token }}
+          ${{ inputs.claude_code_oauth_token }}
+          ${{ steps.claude-review.outputs.github_token }}
         REVIEWERS: ${{ steps.stats.outputs.reviewers }}
         COMPLETE: ${{ steps.stats.outputs.complete }}
       run: |
@@ -381,7 +390,7 @@ runs:
 
         # Redacts and posts the payload. A review never expires, unlike the artifact.
         post_review() {
-          "$ACTION_DIR/redact.sh" "$RUNNER_TEMP/review-payload.json" || return 1
+          "$ACTION_DIR/redact.pl" "$RUNNER_TEMP/review-payload.json" || return 1
           gh api -X POST "repos/$REPO/pulls/$PR/reviews" --input "$RUNNER_TEMP/review-payload.json"
         }
 
@@ -485,6 +494,15 @@ runs:
         fi
         ALL_READ=true
 
+        # A finding whose text is under another key, or is not a string, is posted as it was
+        # written. It is not a proper hand-over, so it does not count as a full review.
+        HAS_TEXT='((.body | type) == "string" and (.body | test("\\S")))'
+        BODIES_OK=true
+        if ! jq -e "all(.findings[]; $HAS_TEXT)" "$FINDINGS_FILE" > /dev/null; then
+          BODIES_OK=false
+          echo "::warning title=Claude review findings lack a body::At least one finding has no usable \"body\", so it is posted as raw JSON and this does not count as a full review."
+        fi
+
         SUMMARY=$(jq -r ".summary // \"\" | tostring | $DEFUSE | .[:8000]" "$FINDINGS_FILE")
 
         # A finding GitHub cannot place on the diff is still a finding, and an agent
@@ -504,16 +522,17 @@ runs:
         '
         # Label each finding with its severity, and with what the validators could not
         # settle, wherever it ends up. An unknown severity reads as medium. A code fence has
-        # to stay at the start of a line.
-        jq '.findings = [.findings[]
+        # to stay at the start of a line. `tojson` writes one line, so nothing in the finding
+        # can close the fence around it.
+        jq "def has_text: $HAS_TEXT;"'
+            .findings = [.findings[]
+              | (if has_text then .body else "```json\n\(tojson)\n```" end) as $text
               | .severity = ((.severity // "" | tostring | ascii_downcase) as $s
                   | {"critical": "high", "high": "high", "low": "low"}[$s] // "medium")
               | .status = (.status // "" | tostring | ascii_downcase)
-              | if (.body | type) == "string" and .body != ""
-                then .body = "**\({"high": "High", "low": "Low"}[.severity] // "Medium")"
+              | .body = "**\({"high": "High", "low": "Low"}[.severity] // "Medium")"
                   + (if .status == "unconfirmed" then ", unconfirmed" else "" end)
-                  + ":**" + (if .body | test("^\\s*(```|~~~)") then "\n\n" else " " end) + .body
-                else . end]' \
+                  + ":**" + (if $text | test("^\\s*(```|~~~)") then "\n\n" else " " end) + $text]' \
           "$FINDINGS_FILE" > "$RUNNER_TEMP/findings.json"
         FINDINGS_FILE="$RUNNER_TEMP/findings.json"
         # Low ones are folded into the review body. Fifty inline comments bury the five that
@@ -623,7 +642,7 @@ runs:
         emit_full_marker() {
           if [ "$COMPLETE" = true ] && [ "$MODE" = full ] \
              && [ "$COVERAGE_OK" = true ] && [ "$ALL_READ" = true ] \
-             && [ "$TRUNCATED" = false ]; then
+             && [ "$BODIES_OK" = true ] && [ "$TRUNCATED" = false ]; then
             echo
             echo "$FULL_MARKER"
           fi
@@ -654,9 +673,14 @@ runs:
 
         jq -n \
           --rawfile body "$RUNNER_TEMP/review-body.md" \
+          --arg sha "$HEAD_SHA" \
           --slurpfile findings "$RUNNER_TEMP/findings-inline.json" \
           '{
              event: "COMMENT",
+             # The commit the line numbers belong to. Without it GitHub takes the newest one,
+             # which is another commit when somebody re-runs an old job. The retry below leaves
+             # it out: it has no line numbers, and a force push may have removed the commit.
+             commit_id: $sha,
              body: $body,
              comments: ($findings[0] | map(
                {path: .path, body: .body, line: .line, side: "RIGHT"}

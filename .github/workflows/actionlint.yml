@@ -28,6 +28,7 @@ jobs:
           bash <(curl -sSfL https://raw.githubusercontent.com/rhysd/actionlint/main/scripts/download-actionlint.bash)
           ./actionlint -color
           shellcheck claude-pr-review/*.sh
+          perl -c claude-pr-review/redact.pl
 
       - name: Check the composite actions parse and keep their contract
         run: |
